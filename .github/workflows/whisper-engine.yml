@@ -1,0 +1,289 @@
+# Builds tmx's voice engine: whisper.cpp's whisper-cli as one self-contained executable per platform,
+# published with a signed SHA256SUMS as the pre-release whisper-engine-<tag>. tmx downloads the file for
+# its machine on demand and accepts it only when SHA256SUMS carries the release key's signature (the
+# same key and check as tmx's updates).
+#
+# tmx's repository starts it whenever its pinned whisper.cpp version changes, giving the tag and the
+# commit that tag must point at. By hand: Actions -> whisper-engine -> Run workflow, or
+#   gh workflow run whisper-engine.yml -R blackcode-ch/nidavellir -f tag=vX.Y.Z -f commit=<40 hex>
+# If the release already has every file it does nothing, so a re-run is cheap; a release missing a
+# file is rebuilt and replaced. The release is a pre-release and never "Latest", so tmx's update
+# channels never see it.
+name: whisper-engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: whisper.cpp tag to build (vX.Y.Z)
+        required: true
+      commit:
+        description: the commit that tag must point at (40 hex)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: whisper-engine
+  cancel-in-progress: false
+
+env:
+  # The release files (keep in step with engineAsset in tmx's internal/transcribe/catalog.go).
+  ASSETS: >-
+    whisper-cli_darwin_arm64
+    whisper-cli_darwin_amd64
+    whisper-cli_linux_amd64
+    whisper-cli_linux_arm64
+    whisper-cli_windows_amd64.exe
+  # The smoke test's model (whisper.cpp's tiny, quantized; 32 MB), pinned like the catalog's.
+  TINY_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny-q5_1.bin
+  TINY_SHA256: 818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7
+
+jobs:
+  pin:
+    name: version and what is published
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      commit: ${{ steps.pin.outputs.commit }}
+      release: ${{ steps.pin.outputs.release }}
+      needed: ${{ steps.have.outputs.needed }}
+    steps:
+      - id: pin
+        name: Check the version
+        env:
+          TAG_IN: ${{ inputs.tag }}
+          COMMIT_IN: ${{ inputs.commit }}
+        run: |
+          tag=$(tr -d '[:space:]' <<<"$TAG_IN")
+          commit=$(tr -d '[:space:]' <<<"$COMMIT_IN")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad tag '$tag'"; exit 1; }
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit '$commit'"; exit 1; }
+          {
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "release=whisper-engine-$tag"
+          } >> "$GITHUB_OUTPUT"
+      - id: have
+        name: Is it published already?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.pin.outputs.release }}
+        run: |
+          have=$(gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          needed=false
+          for a in $ASSETS SHA256SUMS SHA256SUMS.sig; do
+            if ! grep -qxF "$a" <<<"$have"; then
+              echo "missing: $a"
+              needed=true
+            fi
+          done
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+          if [ "$needed" = false ]; then
+            echo "::notice::$RELEASE has every file; nothing to build"
+          fi
+
+  build:
+    name: build (${{ matrix.asset }})
+    needs: pin
+    if: needs.pin.outputs.needed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon: Metal, its shader library embedded in the binary.
+          - asset: whisper-cli_darwin_arm64
+            os: macos-latest
+            cmake: -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
+          # Intel Macs: CPU (AVX2), cross-built on the Apple Silicon runner; the smoke test runs it under Rosetta.
+          - asset: whisper-cli_darwin_amd64
+            os: macos-latest
+            cmake: -DGGML_METAL=OFF -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_SSE42=ON
+          # Linux: the oldest runner for the widest glibc reach; C++ and GCC runtimes linked in.
+          - asset: whisper-cli_linux_amd64
+            os: ubuntu-22.04
+            cmake: -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_SSE42=ON "-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"
+          - asset: whisper-cli_linux_arm64
+            os: ubuntu-22.04-arm
+            cmake: '"-DCMAKE_EXE_LINKER_FLAGS=-static-libstdc++ -static-libgcc"'
+          # Windows: MSVC with the static runtime, so no Visual C++ redistributable is needed.
+          - asset: whisper-cli_windows_amd64.exe
+            os: windows-2022
+            cmake: -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON -DGGML_SSE42=ON
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows
+    steps:
+      - name: Check out whisper.cpp ${{ needs.pin.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/whisper.cpp
+          ref: ${{ needs.pin.outputs.tag }}
+          path: whisper.cpp
+          persist-credentials: false
+      - name: The tag is still the pinned commit
+        env:
+          WANT: ${{ needs.pin.outputs.commit }}
+        run: |
+          got=$(git -C whisper.cpp rev-parse HEAD)
+          [ "$got" = "$WANT" ] || { echo "::error::the tag now points at $got, not at the commit given ($WANT)"; exit 1; }
+      - name: Configure
+        # Always portable and self-contained: no -march=native (GGML_NATIVE=OFF), static libraries,
+        # no OpenMP (libgomp / vcomp140.dll); only whisper-cli is needed.
+        run: |
+          cmake -S whisper.cpp -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_CCACHE=OFF \
+            -DWHISPER_BUILD_IS_DEV=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_SERVER=OFF \
+            -DWHISPER_SDL2=OFF \
+            -DWHISPER_CURL=OFF \
+            ${{ matrix.cmake }}
+      - name: Build
+        run: cmake --build build --config Release --target whisper-cli -j 4
+      - name: Collect
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          mkdir -p out
+          bin=$(find build/bin -type f \( -name whisper-cli -o -name whisper-cli.exe \) | head -n 1)
+          [ -n "$bin" ] || { echo "::error::no whisper-cli was built"; find build -name 'whisper-cli*'; exit 1; }
+          cp "$bin" "out/$ASSET"
+          if [ "$RUNNER_OS" = macOS ]; then
+            codesign --force --sign - "out/$ASSET" # ad hoc, like tmx itself
+          fi
+          ls -l out
+      - name: Self-contained?
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          f="out/$ASSET"
+          case "$RUNNER_OS" in
+          Linux)
+            ldd "$f" || true
+            if ldd "$f" | grep -E 'libstdc\+\+|libgcc_s|libgomp|libwhisper|libggml'; then
+              echo "::error::$ASSET needs shared libraries that are not everywhere"; exit 1
+            fi
+            echo "needs glibc $(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
+            ;;
+          macOS)
+            otool -L "$f"
+            if otool -L "$f" | tail -n +2 | grep -vE '^\s+(/usr/lib/|/System/Library/)'; then
+              echo "::error::$ASSET links libraries outside the system"; exit 1
+            fi
+            vtool -show-build "$f" | grep -E 'minos|platform' || true
+            ;;
+          Windows)
+            vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+            dumpbin=$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' 2>/dev/null | head -n 1 | tr -d '\r')
+            if [ -z "$dumpbin" ]; then
+              echo "::warning::dumpbin not found; the DLL check is skipped"
+            else
+              deps=$("$dumpbin" -nologo -dependents "$f" | tr -d '\r')
+              echo "$deps"
+              # Only the DLL lines: the output also names the file itself (whisper-cli_…).
+              if grep -iE '^\s+\S+\.dll\s*$' <<<"$deps" | grep -iE 'vcruntime|msvcp|vcomp|ucrtbase|ggml|whisper'; then
+                echo "::error::$ASSET needs DLLs that are not part of Windows"; exit 1
+              fi
+            fi
+            ;;
+          esac
+      - name: Smoke test
+        env:
+          ASSET: ${{ matrix.asset }}
+          TAG: ${{ needs.pin.outputs.tag }}
+        run: |
+          # It runs from an empty folder (no DLLs or libraries beside it), says its version, and
+          # transcribes whisper.cpp's sample with the tiny model.
+          dir=$(mktemp -d)
+          cp "out/$ASSET" "$dir/"
+          run=("$dir/$ASSET")
+          if [ "$ASSET" = whisper-cli_darwin_amd64 ]; then
+            arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
+            run=(arch -x86_64 "$dir/$ASSET")
+          fi
+          "${run[@]}" --help >/dev/null 2>&1 || { echo "::error::$ASSET --help fails"; "${run[@]}" --help; exit 1; }
+          version=$("${run[@]}" --version)
+          echo "$version"
+          grep -qF "whisper.cpp version: ${TAG#v}" <<<"$version" || { echo "::error::$ASSET says '$version'"; exit 1; }
+
+          curl -fsSL --retry 3 -o tiny.bin "$TINY_URL"
+          got=$( (sha256sum tiny.bin 2>/dev/null || shasum -a 256 tiny.bin) | cut -d' ' -f1)
+          [ "$got" = "$TINY_SHA256" ] || { echo "::error::the tiny model does not match its checksum"; exit 1; }
+          set +e
+          "${run[@]}" -m tiny.bin -f whisper.cpp/samples/jfk.wav -l en -t 2 -oj -of jfk -np
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ] && [ "$ASSET" = whisper-cli_darwin_amd64 ]; then
+            # Rosetta lacks some of the x86 instructions an Intel Mac has (AVX2 before macOS 15).
+            echo "::warning::$ASSET did not transcribe under Rosetta (exit $code); --version passed, the transcription is not checked here"
+            exit 0
+          fi
+          [ "$code" -eq 0 ] || { echo "::error::$ASSET failed to transcribe (exit $code)"; exit 1; }
+          cat jfk.json
+          tr -d '\r' < jfk.json | tr '[:upper:]' '[:lower:]' | grep -q 'ask not what your country can do for you' \
+            || { echo "::error::$ASSET transcribed jfk.wav wrongly"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: publish ${{ needs.pin.outputs.release }}
+    needs: [pin, build]
+    # Publish what was built even when a platform failed (this run still fails, so it shows); a
+    # later run rebuilds everything and replaces the files.
+    if: ${{ !cancelled() && needs.pin.outputs.needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Sign and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TMX_RELEASE_SIGNING_KEY: ${{ secrets.TMX_RELEASE_SIGNING_KEY }}
+          RELEASE: ${{ needs.pin.outputs.release }}
+          TAG: ${{ needs.pin.outputs.tag }}
+        run: |
+          set -o pipefail
+          cd dist
+          ls -l
+          n=$(find . -maxdepth 1 -type f -name 'whisper-cli_*' | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::nothing was built"; exit 1; }
+          # The daemon refuses an engine without the release key's signature, so an unsigned
+          # release is no use: fail instead (make release-key in tmx's repository sets it).
+          if [ -z "$TMX_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::TMX_RELEASE_SIGNING_KEY is not set"; exit 1
+          fi
+          chmod 755 whisper-cli_*
+          rm -f SHA256SUMS SHA256SUMS.sig
+          sha256sum -- whisper-cli_* > SHA256SUMS
+          key=$(mktemp)
+          chmod 600 "$key"
+          printf '%s\n' "$TMX_RELEASE_SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in SHA256SUMS | base64 -w0 > SHA256SUMS.sig
+          rm -f "$key"
+          echo >> SHA256SUMS.sig
+          cat SHA256SUMS
+          notes="The voice engine of tmx: whisper-cli from whisper.cpp ${TAG} (https://github.com/ggml-org/whisper.cpp/releases/tag/${TAG}, MIT), built by this repository's whisper-engine workflow (run ${GITHUB_RUN_ID}). tmx downloads the file for its machine when the owner sets up voice and checks it against the signed SHA256SUMS. Not a tmx release."
+          if ! gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Voice engine: whisper.cpp ${TAG}" --notes "$notes"
+          fi
+          gh release upload "$RELEASE" --repo "$GITHUB_REPOSITORY" --clobber -- whisper-cli_* SHA256SUMS SHA256SUMS.sig
+          [ "$n" -eq "$(wc -w <<<"$ASSETS")" ] || { echo "::error::only $n of the platforms were built; the release is incomplete"; exit 1; }
