@@ -9,9 +9,23 @@ elsewhere; this repository holds the releases, and the build of tmx's voice engi
 | --- | --- |
 | `tmx/vX.Y.Z` | a version of tmx |
 | `tmx/latest` | the newest build of tmx's main branch, replaced on every change (a pre-release) |
+| `set/vX.Y.Z` | every program at one version, for Nix: a signed binary cache per machine and the deploy tool (`foundation`) |
 | `whisper-engine-vX.Y.Z` | tmx's voice engine: [whisper.cpp](https://github.com/ggml-org/whisper.cpp)'s `whisper-cli` (MIT), built here by `.github/workflows/whisper-engine.yml`; tmx downloads it by itself when voice is set up |
 
-## Installing tmx
+## Installing everything (Nix)
+
+On macOS, Linux, or Linux in WSL2, with [Nix](https://determinate.systems/nix) installed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/blackcode-ch/nidavellir/main/install.sh | sh              # production
+curl -fsSL https://raw.githubusercontent.com/blackcode-ch/nidavellir/main/install.sh | sh -s -- staging # staging
+```
+
+It installs the set its channel names (`channels/production.json` or `channels/staging.json`, both
+signed with the key below), runs the programs as services and switches to new sets by itself.
+`foundation status` shows what runs.
+
+## Installing tmx alone
 
 Take the newest `tmx/v…` release and the file for your machine:
 
