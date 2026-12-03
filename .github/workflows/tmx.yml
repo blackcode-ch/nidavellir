@@ -3,8 +3,9 @@
 #   staging      the rolling pre-release tmx/staging, replaced on every push to the source's staging branch
 #   production   the release tmx/vX.Y.Z, from the source's tag vX.Y.Z (a pre-release for vX.Y.Z-rc1 and the like)
 #
-# tmx's source is the private blackcode-ch/tmx-foundation; its build workflow starts this one once its tests pass,
-# giving the channel, the commit and (production) the version. By hand: Actions -> tmx -> Run workflow, or
+# tmx's source is the private blackcode-ch/tmx-foundation; its build workflow starts this one on every push to
+# staging and every vX.Y.Z tag, giving the channel, the commit and (production) the version. This run lints and
+# tests that commit itself before building, so nothing is published that fails them. By hand: Actions -> tmx -> Run workflow, or
 #   gh workflow run tmx.yml -R blackcode-ch/nidavellir -f channel=staging -f commit=<40 hex>
 #   gh workflow run tmx.yml -R blackcode-ch/nidavellir -f channel=production -f commit=<40 hex> -f version=vX.Y.Z
 #
@@ -48,7 +49,7 @@ jobs:
   build:
     name: ${{ inputs.channel }} (${{ inputs.version || inputs.commit }})
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: write # the releases
     steps:
@@ -145,11 +146,19 @@ jobs:
           GOBIN="$RUNNER_TEMP/bin" go install "github.com/wailsapp/wails/v2/cmd/wails@$wails_version"
           echo "WAILS=$RUNNER_TEMP/bin/wails" >> "$GITHUB_ENV"
 
+      - name: Dependencies
+        working-directory: src
+        run: make deps
+      # The same checks as the source's own CI. Some tests start real pseudo-terminals and libp2p hosts on
+      # loopback, in throwaway state directories; tests that need a real `claude` are skipped unless
+      # TMXG_LIVE=1, which is not set here.
+      - name: Lint, typecheck, vet and test
+        working-directory: src
+        run: make lint typecheck vet test JOBS=3 NICE=
+
       - name: Headless binaries
         working-directory: src
-        run: |
-          make deps
-          make dist JOBS=3 NICE= # dist/tmx_<version>_<os>_<arch>[.exe]
+        run: make dist JOBS=3 NICE= # dist/tmx_<version>_<os>_<arch>[.exe]
 
       - name: Signing certificate
         working-directory: src
