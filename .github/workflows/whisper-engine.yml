@@ -3,7 +3,7 @@
 # its machine on demand and accepts it only when SHA256SUMS carries the release key's signature (the
 # same key and check as tmx's updates).
 #
-# tmx's source (blackcode-ch/foundation) starts it whenever its pinned whisper.cpp version changes, giving the tag and the
+# tmx's source (blackcode-ch/tmx-foundation) starts it whenever its pinned whisper.cpp version changes, giving the tag and the
 # commit that tag must point at. By hand: Actions -> whisper-engine -> Run workflow, or
 #   gh workflow run whisper-engine.yml -R blackcode-ch/nidavellir -f tag=vX.Y.Z -f commit=<40 hex>
 # If the release already has every file it does nothing, so a re-run is cheap; a release missing a

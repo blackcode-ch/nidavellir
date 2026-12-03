@@ -3,7 +3,7 @@
 #   staging      the rolling pre-release tmx/staging, replaced on every push to the source's staging branch
 #   production   the release tmx/vX.Y.Z, from the source's tag vX.Y.Z (a pre-release for vX.Y.Z-rc1 and the like)
 #
-# tmx's source is the private blackcode-ch/foundation; its build workflow starts this one once its tests pass,
+# tmx's source is the private blackcode-ch/tmx-foundation; its build workflow starts this one once its tests pass,
 # giving the channel, the commit and (production) the version. By hand: Actions -> tmx -> Run workflow, or
 #   gh workflow run tmx.yml -R blackcode-ch/nidavellir -f channel=staging -f commit=<40 hex>
 #   gh workflow run tmx.yml -R blackcode-ch/nidavellir -f channel=production -f commit=<40 hex> -f version=vX.Y.Z
@@ -13,7 +13,7 @@
 # across updates) and the Windows desktop exe, cross-built. Every release carries a SHA256SUMS signed with the
 # release key; installs take only files whose signature checks out.
 #
-# Secrets: FOUNDATION_DEPLOY_KEY (the private half of a read-only deploy key on blackcode-ch/foundation),
+# Secrets: FOUNDATION_DEPLOY_KEY (the private half of a read-only deploy key on blackcode-ch/tmx-foundation),
 # TMX_RELEASE_SIGNING_KEY (make release-key), MACOS_SIGNING_P12 and MACOS_SIGNING_PASSWORD (make signing-cert).
 # This repository is public, so the build log is too; the source never leaves the runner.
 name: tmx
@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SOURCE_REPO: blackcode-ch/foundation
+  SOURCE_REPO: blackcode-ch/tmx-foundation
 
 jobs:
   build:
