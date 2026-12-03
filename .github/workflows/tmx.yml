@@ -89,6 +89,13 @@ jobs:
             echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
 
+      # This repository first (its scripts/ publish the release); a checkout empties the folder, so the
+      # source goes into src/ after it.
+      - name: Check out this repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Check out the source
         uses: actions/checkout@v4
         with:
