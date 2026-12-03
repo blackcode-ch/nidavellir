@@ -13,7 +13,7 @@
 # across updates) and the Windows desktop exe, cross-built. Every release carries a SHA256SUMS signed with the
 # release key; installs take only files whose signature checks out.
 #
-# Secrets: FOUNDATION_TOKEN (fine-grained, blackcode-ch/foundation only, Contents: read-only),
+# Secrets: FOUNDATION_DEPLOY_KEY (the private half of a read-only deploy key on blackcode-ch/foundation),
 # TMX_RELEASE_SIGNING_KEY (make release-key), MACOS_SIGNING_P12 and MACOS_SIGNING_PASSWORD (make signing-cert).
 # This repository is public, so the build log is too; the source never leaves the runner.
 name: tmx
@@ -59,13 +59,13 @@ jobs:
           COMMIT_IN: ${{ inputs.commit }}
           VERSION_IN: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
-          FOUNDATION_TOKEN: ${{ secrets.FOUNDATION_TOKEN }}
+          FOUNDATION_DEPLOY_KEY: ${{ secrets.FOUNDATION_DEPLOY_KEY }}
           TMX_RELEASE_SIGNING_KEY: ${{ secrets.TMX_RELEASE_SIGNING_KEY }}
         run: |
           commit=$(tr -d '[:space:]' <<<"$COMMIT_IN")
           version=$(tr -d '[:space:]' <<<"$VERSION_IN")
           [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit '$commit'"; exit 1; }
-          [ -n "$FOUNDATION_TOKEN" ] || { echo "::error::the secret FOUNDATION_TOKEN is not set (read access to $SOURCE_REPO)"; exit 1; }
+          [ -n "$FOUNDATION_DEPLOY_KEY" ] || { echo "::error::the secret FOUNDATION_DEPLOY_KEY is not set (a read-only deploy key on $SOURCE_REPO)"; exit 1; }
           # Installs refuse unsigned releases, so an unsigned build is no use.
           [ -n "$TMX_RELEASE_SIGNING_KEY" ] || { echo "::error::the secret TMX_RELEASE_SIGNING_KEY is not set (make release-key)"; exit 1; }
           case "$CHANNEL" in
@@ -94,7 +94,7 @@ jobs:
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ steps.in.outputs.commit }}
-          token: ${{ secrets.FOUNDATION_TOKEN }}
+          ssh-key: ${{ secrets.FOUNDATION_DEPLOY_KEY }}
           fetch-depth: 0 # tags, for git describe (the version)
           persist-credentials: false
           path: src
