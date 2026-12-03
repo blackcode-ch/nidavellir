@@ -211,17 +211,20 @@ jobs:
           cd release
           ../scripts/release-sums.sh # SHA256SUMS and SHA256SUMS.sig
           short="${COMMIT:0:7}"
+          # The tag goes on this repository's main as it is now: a commit main has moved past since the run
+          # started can be refused as a release target.
+          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
           warn="Not notarized: on a fresh download macOS asks you to allow it (right-click → Open), Windows SmartScreen → More info → Run anyway."
           if [ "$CHANNEL" = staging ]; then
             notes="tmx $VERSION, the newest build of the staging branch (${short}, $(date -u '+%Y-%m-%d %H:%M UTC')). It is replaced on every push to staging; for a fixed version use a tmx/v* release. $warn"
             # Uploaded as the draft tmx/staging-next; the old tmx/staging goes only once every file is up, so
             # installs never see a missing or half-uploaded release.
-            TAG="$TAG" ROLLING=1 PRERELEASE=1 TARGET="$GITHUB_SHA" TITLE="tmx staging (${short})" NOTES="$notes" \
+            TAG="$TAG" ROLLING=1 PRERELEASE=1 TARGET="$target" TITLE="tmx staging (${short})" NOTES="$notes" \
               ../scripts/publish-release.sh
           else
             prerelease=""
             case "$VERSION" in *-*) prerelease=1 ;; esac
             notes="tmx ${VERSION}, built from commit ${short} of tmx's source. $warn"
-            TAG="$TAG" TARGET="$GITHUB_SHA" PRERELEASE="$prerelease" TITLE="tmx ${VERSION}" NOTES="$notes" \
+            TAG="$TAG" TARGET="$target" PRERELEASE="$prerelease" TITLE="tmx ${VERSION}" NOTES="$notes" \
               ../scripts/publish-release.sh
           fi
