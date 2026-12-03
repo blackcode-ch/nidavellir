@@ -1,0 +1,211 @@
+# Builds tmx and publishes it here, for the two update channels:
+#
+#   staging      the rolling pre-release tmx/staging, replaced on every push to the source's staging branch
+#   production   the release tmx/vX.Y.Z, from the source's tag vX.Y.Z (a pre-release for vX.Y.Z-rc1 and the like)
+#
+# tmx's source is the private blackcode-ch/foundation; its build workflow starts this one once its tests pass,
+# giving the channel, the commit and (production) the version. By hand: Actions -> tmx -> Run workflow, or
+#   gh workflow run tmx.yml -R blackcode-ch/nidavellir -f channel=staging -f commit=<40 hex>
+#   gh workflow run tmx.yml -R blackcode-ch/nidavellir -f channel=production -f commit=<40 hex> -f version=vX.Y.Z
+#
+# It runs on GitHub's own Apple Silicon Mac (free for a public repository): the headless binaries for every
+# platform, tmx.app (signed with the certificate from `make signing-cert`, so macOS keeps tmx's permissions
+# across updates) and the Windows desktop exe, cross-built. Every release carries a SHA256SUMS signed with the
+# release key; installs take only files whose signature checks out.
+#
+# Secrets: FOUNDATION_TOKEN (fine-grained, blackcode-ch/foundation only, Contents: read-only),
+# TMX_RELEASE_SIGNING_KEY (make release-key), MACOS_SIGNING_P12 and MACOS_SIGNING_PASSWORD (make signing-cert).
+# This repository is public, so the build log is too; the source never leaves the runner.
+name: tmx
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: staging or production
+        type: choice
+        options: [staging, production]
+        required: true
+      commit:
+        description: the source commit to build (40 hex)
+        required: true
+      version:
+        description: production only, the source's tag at that commit (vX.Y.Z)
+        required: false
+
+permissions:
+  contents: read
+
+# One build per channel at a time; a newer staging build waits for the one publishing.
+concurrency:
+  group: tmx-${{ inputs.channel }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: blackcode-ch/foundation
+
+jobs:
+  build:
+    name: ${{ inputs.channel }} (${{ inputs.version || inputs.commit }})
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write # the releases
+    steps:
+      - name: Check the inputs
+        id: in
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          COMMIT_IN: ${{ inputs.commit }}
+          VERSION_IN: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          FOUNDATION_TOKEN: ${{ secrets.FOUNDATION_TOKEN }}
+          TMX_RELEASE_SIGNING_KEY: ${{ secrets.TMX_RELEASE_SIGNING_KEY }}
+        run: |
+          commit=$(tr -d '[:space:]' <<<"$COMMIT_IN")
+          version=$(tr -d '[:space:]' <<<"$VERSION_IN")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit '$commit'"; exit 1; }
+          [ -n "$FOUNDATION_TOKEN" ] || { echo "::error::the secret FOUNDATION_TOKEN is not set (read access to $SOURCE_REPO)"; exit 1; }
+          # Installs refuse unsigned releases, so an unsigned build is no use.
+          [ -n "$TMX_RELEASE_SIGNING_KEY" ] || { echo "::error::the secret TMX_RELEASE_SIGNING_KEY is not set (make release-key)"; exit 1; }
+          case "$CHANNEL" in
+          staging)
+            [ -z "$version" ] || { echo "::error::a staging build takes no version"; exit 1; }
+            tag=tmx/staging
+            ;;
+          production)
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::bad version '$version' (vX.Y.Z)"; exit 1; }
+            tag="tmx/$version"
+            # A published version is never replaced (installs may run it); a draft left by a failed run is.
+            if [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+              echo "::error::$tag is published already"; exit 1
+            fi
+            ;;
+          *) echo "::error::bad channel '$CHANNEL'"; exit 1 ;;
+          esac
+          {
+            echo "commit=$commit"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ steps.in.outputs.commit }}
+          token: ${{ secrets.FOUNDATION_TOKEN }}
+          fetch-depth: 0 # tags, for git describe (the version)
+          persist-credentials: false
+          path: src
+
+      - name: The version
+        id: v
+        working-directory: src
+        env:
+          COMMIT: ${{ steps.in.outputs.commit }}
+          VERSION: ${{ steps.in.outputs.version }}
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::checked out $(git rev-parse HEAD), not $COMMIT"; exit 1; }
+          described=$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo dev) # same as the Makefile
+          if [ -n "$VERSION" ]; then
+            at=$(git rev-parse -q --verify "refs/tags/$VERSION^{commit}" || true)
+            [ "$at" = "$COMMIT" ] || { echo "::error::the tag $VERSION is at '${at:-nothing}' in the source, not at $COMMIT"; exit 1; }
+            [ "$described" = "$VERSION" ] || { echo "::error::git describe says $described, not $VERSION"; exit 1; }
+          fi
+          [[ "$described" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "::error::no vX.Y.Z tag before this commit in the source (git describe: $described): installs would not update to it"; exit 1; }
+          echo "version=$described" >> "$GITHUB_OUTPUT"
+          echo "building tmx $described"
+
+      # Go from go.mod, Node with pnpm (as the source's .github/actions/setup), the Wails CLI as its Makefile says.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.14.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: src/ui/pnpm-lock.yaml
+      - name: Install the Wails CLI
+        working-directory: src
+        run: |
+          wails_version=$(sed -n 's/^WAILS_VERSION := //p' Makefile)
+          [ -n "$wails_version" ] || { echo "::error::no WAILS_VERSION in the Makefile"; exit 1; }
+          GOBIN="$RUNNER_TEMP/bin" go install "github.com/wailsapp/wails/v2/cmd/wails@$wails_version"
+          echo "WAILS=$RUNNER_TEMP/bin/wails" >> "$GITHUB_ENV"
+
+      - name: Headless binaries
+        working-directory: src
+        run: |
+          make deps
+          make dist JOBS=3 NICE= # dist/tmx_<version>_<os>_<arch>[.exe]
+
+      - name: Signing certificate
+        working-directory: src
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_SIGNING_P12" ]; then
+            echo "::warning::MACOS_SIGNING_P12 is not set: tmx.app is signed ad hoc, so macOS forgets its microphone and screen-recording permissions on every update (make signing-cert)"
+            exit 0
+          fi
+          scripts/signing-keychain.sh "$RUNNER_TEMP/signing"
+      - name: Desktop apps
+        working-directory: src
+        run: |
+          make app WAILS="$WAILS" NICE=
+          codesign -dv --verbose=2 build/bin/tmx.app 2>&1 | grep -E '^(Identifier|Authority|Signature)'
+          codesign -d -r- build/bin/tmx.app 2>&1 | grep designated
+          make app-windows WAILS="$WAILS" NICE= # build/bin/tmx.exe
+      - name: Remove the signing keychain
+        if: always()
+        working-directory: src
+        run: '[ ! -x scripts/signing-keychain.sh ] || scripts/signing-keychain.sh --delete "$RUNNER_TEMP/signing"'
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          rm -rf release && mkdir release
+          cp src/dist/tmx_"${VERSION}"_* release/
+          # Without extended attributes: ditto would store them as ._name files, which unzip tools other
+          # than ditto (older tmx updaters among them) write into the bundle, breaking its signature.
+          ditto -c -k --norsrc --noextattr --noacl --noqtn --keepParent src/build/bin/tmx.app "release/tmx-desktop_${VERSION}_darwin_arm64.app.zip"
+          if unzip -Z1 "release/tmx-desktop_${VERSION}_darwin_arm64.app.zip" | grep -E '(^|/)\._|^__MACOSX/'; then
+            echo "::error::the app zip still holds AppleDouble files"; exit 1
+          fi
+          cp src/build/bin/tmx.exe "release/tmx-desktop_${VERSION}_windows_amd64.exe"
+          rm -rf src # nothing of the source goes further
+          ls -l release
+
+      - name: Sign and publish ${{ steps.in.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TMX_RELEASE_SIGNING_KEY: ${{ secrets.TMX_RELEASE_SIGNING_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          COMMIT: ${{ steps.in.outputs.commit }}
+          VERSION: ${{ steps.v.outputs.version }}
+          TAG: ${{ steps.in.outputs.tag }}
+        run: |
+          cd release
+          ../scripts/release-sums.sh # SHA256SUMS and SHA256SUMS.sig
+          short="${COMMIT:0:7}"
+          warn="Not notarized: on a fresh download macOS asks you to allow it (right-click → Open), Windows SmartScreen → More info → Run anyway."
+          if [ "$CHANNEL" = staging ]; then
+            notes="tmx $VERSION, the newest build of the staging branch (${short}, $(date -u '+%Y-%m-%d %H:%M UTC')). It is replaced on every push to staging; for a fixed version use a tmx/v* release. $warn"
+            # Uploaded as the draft tmx/staging-next; the old tmx/staging goes only once every file is up, so
+            # installs never see a missing or half-uploaded release.
+            TAG="$TAG" ROLLING=1 PRERELEASE=1 TARGET="$GITHUB_SHA" TITLE="tmx staging (${short})" NOTES="$notes" \
+              ../scripts/publish-release.sh
+          else
+            prerelease=""
+            case "$VERSION" in *-*) prerelease=1 ;; esac
+            notes="tmx ${VERSION}, built from commit ${short} of tmx's source. $warn"
+            TAG="$TAG" TARGET="$GITHUB_SHA" PRERELEASE="$prerelease" TITLE="tmx ${VERSION}" NOTES="$notes" \
+              ../scripts/publish-release.sh
+          fi
