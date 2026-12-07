@@ -1,0 +1,164 @@
+# Builds memory, the foundation's independent program, and publishes it here as its own releases:
+#
+#   staging      the rolling pre-release memory/staging, replaced on every push to the source's staging branch
+#   production   the release memory/vX.Y.Z, from the source's tag memory/vX.Y.Z (a pre-release for -rc1 and the like)
+#
+# memory's source is memory/ in the private blackcode-ch/tmx-foundation (its own Go module); that repository's
+# build workflow starts this one, giving the channel, the commit and (production) the version vX.Y.Z. This run
+# lints and tests memory at that commit before building it. By hand: Actions -> memory -> Run workflow, or
+#   gh workflow run memory.yml -R blackcode-ch/nidavellir -f channel=staging -f commit=<40 hex>
+#   gh workflow run memory.yml -R blackcode-ch/nidavellir -f channel=production -f commit=<40 hex> -f version=vX.Y.Z
+#
+# Pure Go, cross-built for every platform on GitHub's own Linux machine (free for a public repository). The
+# release carries a SHA256SUMS signed with the release key, as tmx's do. Secrets: FOUNDATION_DEPLOY_KEY and
+# TMX_RELEASE_SIGNING_KEY (see tmx.yml). This repository is public, so the build log is too; the source never
+# leaves the runner.
+name: memory
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: staging or production
+        type: choice
+        options: [staging, production]
+        required: true
+      commit:
+        description: the source commit to build (40 hex)
+        required: true
+      version:
+        description: production only, the version of the source's tag memory/vX.Y.Z at that commit (vX.Y.Z)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: memory-${{ inputs.channel }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: blackcode-ch/tmx-foundation
+
+jobs:
+  build:
+    name: ${{ inputs.channel }} (${{ inputs.version || inputs.commit }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # the releases
+    steps:
+      - name: Check the inputs
+        id: in
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          COMMIT_IN: ${{ inputs.commit }}
+          VERSION_IN: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          FOUNDATION_DEPLOY_KEY: ${{ secrets.FOUNDATION_DEPLOY_KEY }}
+        run: |
+          commit=$(tr -d '[:space:]' <<<"$COMMIT_IN")
+          version=$(tr -d '[:space:]' <<<"$VERSION_IN")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit '$commit'"; exit 1; }
+          [ -n "$FOUNDATION_DEPLOY_KEY" ] || { echo "::error::the secret FOUNDATION_DEPLOY_KEY is not set (a read-only deploy key on $SOURCE_REPO)"; exit 1; }
+          case "$CHANNEL" in
+          staging)
+            [ -z "$version" ] || { echo "::error::a staging build takes no version"; exit 1; }
+            tag=memory/staging
+            ;;
+          production)
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::bad version '$version' (vX.Y.Z)"; exit 1; }
+            tag="memory/$version"
+            if [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+              echo "::error::$tag is published already"; exit 1
+            fi
+            ;;
+          *) echo "::error::bad channel '$CHANNEL'"; exit 1 ;;
+          esac
+          {
+            echo "commit=$commit"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out this repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ steps.in.outputs.commit }}
+          ssh-key: ${{ secrets.FOUNDATION_DEPLOY_KEY }}
+          fetch-depth: 0 # tags, for git describe (the version)
+          persist-credentials: false
+          path: src
+
+      - name: The version
+        id: v
+        working-directory: src
+        env:
+          COMMIT: ${{ steps.in.outputs.commit }}
+          VERSION: ${{ steps.in.outputs.version }}
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::checked out $(git rev-parse HEAD), not $COMMIT"; exit 1; }
+          [ -f memory/go.mod ] || { echo "::error::no memory/go.mod at $COMMIT"; exit 1; }
+          described=$(git describe --tags --match 'memory/v[0-9]*' --always --dirty 2>/dev/null | sed 's|^memory/||') # as the Makefile
+          if [ -n "$VERSION" ]; then
+            at=$(git rev-parse -q --verify "refs/tags/memory/$VERSION^{commit}" || true)
+            [ "$at" = "$COMMIT" ] || { echo "::error::the tag memory/$VERSION is at '${at:-nothing}' in the source, not at $COMMIT"; exit 1; }
+            [ "$described" = "$VERSION" ] || { echo "::error::git describe says $described, not $VERSION"; exit 1; }
+          fi
+          echo "version=${described:-dev}" >> "$GITHUB_OUTPUT"
+          echo "building memory ${described:-dev}"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/memory/go.mod
+          cache-dependency-path: src/memory/go.mod
+
+      - name: Lint, vet and test
+        working-directory: src
+        run: make lint-memory vet-memory test-memory JOBS=3 NICE=
+
+      - name: Binaries
+        working-directory: src
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: make dist-memory MEMORY_VERSION="$VERSION" JOBS=3 NICE= # dist/memory/memory_<version>_<os>_<arch>[.exe]
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          rm -rf release && mkdir release
+          cp src/dist/memory/memory_"${VERSION}"_* release/
+          rm -rf src # nothing of the source goes further
+          ls -l release
+
+      - name: Sign and publish ${{ steps.in.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TMX_RELEASE_SIGNING_KEY: ${{ secrets.TMX_RELEASE_SIGNING_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          COMMIT: ${{ steps.in.outputs.commit }}
+          VERSION: ${{ steps.v.outputs.version }}
+          TAG: ${{ steps.in.outputs.tag }}
+        run: |
+          cd release
+          ../scripts/release-sums.sh # SHA256SUMS and SHA256SUMS.sig
+          short="${COMMIT:0:7}"
+          target=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$CHANNEL" = staging ]; then
+            notes="memory $VERSION, the newest build of the staging branch (${short}, $(date -u '+%Y-%m-%d %H:%M UTC')). It is replaced on every push to staging; for a fixed version use a memory/v* release."
+            TAG="$TAG" ROLLING=1 PRERELEASE=1 TARGET="$target" TITLE="memory staging (${short})" NOTES="$notes" \
+              ../scripts/publish-release.sh
+          else
+            prerelease=""
+            case "$VERSION" in *-*) prerelease=1 ;; esac
+            notes="memory ${VERSION}, built from commit ${short} of the foundation's source."
+            TAG="$TAG" TARGET="$target" PRERELEASE="$prerelease" TITLE="memory ${VERSION}" NOTES="$notes" \
+              ../scripts/publish-release.sh
+          fi
