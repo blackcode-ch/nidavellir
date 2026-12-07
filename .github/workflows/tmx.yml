@@ -125,11 +125,19 @@ jobs:
           echo "version=$described" >> "$GITHUB_OUTPUT"
           echo "building tmx $described"
 
+      # tmx's Go module is in tmx/ since the source became a monorepo; older commits have it at the root.
+      - name: The layout
+        id: layout
+        run: |
+          if [ -f src/tmx/go.mod ]; then dir=tmx; else dir=.; fi
+          echo "tmx=$dir" >> "$GITHUB_OUTPUT"
+          echo "TMX_DIR=$dir" >> "$GITHUB_ENV"
+
       # Go from go.mod, Node with pnpm (as the source's .github/actions/setup), the Wails CLI as its Makefile says.
       - uses: actions/setup-go@v5
         with:
-          go-version-file: src/go.mod
-          cache-dependency-path: src/go.sum
+          go-version-file: src/${{ steps.layout.outputs.tmx }}/go.mod
+          cache-dependency-path: src/${{ steps.layout.outputs.tmx }}/go.sum
       - uses: pnpm/action-setup@v4
         with:
           version: 12.14.0
@@ -170,18 +178,18 @@ jobs:
             echo "::warning::MACOS_SIGNING_P12 is not set: tmx.app is signed ad hoc, so macOS forgets its microphone and screen-recording permissions on every update (make signing-cert)"
             exit 0
           fi
-          scripts/signing-keychain.sh "$RUNNER_TEMP/signing"
+          "$TMX_DIR/scripts/signing-keychain.sh" "$RUNNER_TEMP/signing"
       - name: Desktop apps
         working-directory: src
         run: |
           make app WAILS="$WAILS" NICE=
-          codesign -dv --verbose=2 build/bin/tmx.app 2>&1 | grep -E '^(Identifier|Authority|Signature)'
-          codesign -d -r- build/bin/tmx.app 2>&1 | grep designated
+          codesign -dv --verbose=2 "$TMX_DIR/build/bin/tmx.app" 2>&1 | grep -E '^(Identifier|Authority|Signature)'
+          codesign -d -r- "$TMX_DIR/build/bin/tmx.app" 2>&1 | grep designated
           make app-windows WAILS="$WAILS" NICE= # build/bin/tmx.exe
       - name: Remove the signing keychain
         if: always()
         working-directory: src
-        run: '[ ! -x scripts/signing-keychain.sh ] || scripts/signing-keychain.sh --delete "$RUNNER_TEMP/signing"'
+        run: '[ ! -x "$TMX_DIR/scripts/signing-keychain.sh" ] || "$TMX_DIR/scripts/signing-keychain.sh" --delete "$RUNNER_TEMP/signing"'
 
       - name: Package
         env:
@@ -191,11 +199,11 @@ jobs:
           cp src/dist/tmx_"${VERSION}"_* release/
           # Without extended attributes: ditto would store them as ._name files, which unzip tools other
           # than ditto (older tmx updaters among them) write into the bundle, breaking its signature.
-          ditto -c -k --norsrc --noextattr --noacl --noqtn --keepParent src/build/bin/tmx.app "release/tmx-desktop_${VERSION}_darwin_arm64.app.zip"
+          ditto -c -k --norsrc --noextattr --noacl --noqtn --keepParent "src/$TMX_DIR/build/bin/tmx.app" "release/tmx-desktop_${VERSION}_darwin_arm64.app.zip"
           if unzip -Z1 "release/tmx-desktop_${VERSION}_darwin_arm64.app.zip" | grep -E '(^|/)\._|^__MACOSX/'; then
             echo "::error::the app zip still holds AppleDouble files"; exit 1
           fi
-          cp src/build/bin/tmx.exe "release/tmx-desktop_${VERSION}_windows_amd64.exe"
+          cp "src/$TMX_DIR/build/bin/tmx.exe" "release/tmx-desktop_${VERSION}_windows_amd64.exe"
           rm -rf src # nothing of the source goes further
           ls -l release
 
