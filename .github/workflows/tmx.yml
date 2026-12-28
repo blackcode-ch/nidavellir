@@ -126,17 +126,20 @@ jobs:
           echo "building tmx $described"
 
       # tmx's Go module is in tmx/ since the source became a monorepo; older commits have it at the root.
+      # `make lint` covers memory/ too, which needs a newer Go than tmx: its go.mod gives the version when it is there.
       - name: The layout
         id: layout
         run: |
           if [ -f src/tmx/go.mod ]; then dir=tmx; else dir=.; fi
+          if [ -f src/memory/go.mod ]; then gomod=memory/go.mod; else gomod=$dir/go.mod; fi
           echo "tmx=$dir" >> "$GITHUB_OUTPUT"
+          echo "gomod=$gomod" >> "$GITHUB_OUTPUT"
           echo "TMX_DIR=$dir" >> "$GITHUB_ENV"
 
-      # Go from go.mod, Node with pnpm (as the source's .github/actions/setup), the Wails CLI as its Makefile says.
+      # Go from the go.mod above, Node with pnpm (as the source's .github/actions/setup), the Wails CLI as its Makefile says.
       - uses: actions/setup-go@v5
         with:
-          go-version-file: src/${{ steps.layout.outputs.tmx }}/go.mod
+          go-version-file: src/${{ steps.layout.outputs.gomod }}
           cache-dependency-path: src/${{ steps.layout.outputs.tmx }}/go.sum
       - uses: pnpm/action-setup@v4
         with:
